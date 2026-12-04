@@ -233,102 +233,149 @@ export function createAppServer(options = {}) {
 
   /**
    * Handle Stremio /subtitles/:type/:id(/:extra).json
-   * Scans candidate subtitles from upstream addons, correlates against active Audio VAD
-   * (or Consensus + Release Metadata fallback), ranks them, and serves an Auto-Synced #1 track.
+   * Runs target subtitle download, reference subtitle download, and Audio VAD wait
+   * ALL IN PARALLEL under a strict ~5s total budget so Google TV never times out!
    */
   async function handleSubtitlesRequest(req, res, config, type, rawId, rawExtra = '') {
+    const reqStartMs = Date.now();
     const id = decodeURIComponent(rawId.replace(/\.json$/i, ''));
     const extra = parseExtraArgs(rawExtra);
     const origin = getPublicOrigin(req);
 
-    // Fetch candidate subtitle descriptors & locate active audio VAD probe in parallel
-    const [rawCandidates, probeLookup] = await Promise.all([
-      fetchUpstreamSubtitles(config.subtitleAddons, type, id, extra, {
+    // Hard cap on how long we wait for Audio VAD so total HTTP latency stays < 5.5s
+    const vadWaitMs = Math.min(4200, Math.max(1500, config.probeWaitMs || 4200));
+    const refLang = normalizeLang(config.referenceLang || 'eng');
+    const wantsNonRefLang =
+      Boolean(refLang) &&
+      config.languages.some((l) => normalizeLang(l) !== refLang);
+
+    // Task 1: Fetch & download user's target-language subtitles immediately
+    const targetTask = (async () => {
+      const raw = await fetchUpstreamSubtitles(config.subtitleAddons, type, id, extra, {
         languages: config.languages,
-      }),
-      sessionManager.findProbeForSubtitles({
-        id,
-        filename: extra.filename || '',
-        videoSize: Number(extra.videoSize) || 0,
-        waitMs: config.probeWaitMs,
-      }),
+        timeoutMs: 3800,
+      });
+      if (raw.length === 0) return { raw: [], parsedByLang: new Map() };
+
+      const byLang = new Map();
+      for (const c of raw) {
+        const lang = normalizeLang(c.lang) || 'eng';
+        if (!byLang.has(lang)) byLang.set(lang, []);
+        byLang.get(lang).push(c);
+      }
+
+      const perLangLimit = Math.max(
+        4,
+        Math.min(10, Math.ceil(config.maxCandidates / Math.max(1, byLang.size)))
+      );
+
+      const parsedByLang = new Map();
+      await Promise.all(
+        [...byLang.entries()].map(async ([lang, list]) => {
+          const parsed = await downloadCandidateSubtitles(list, {
+            limit: perLangLimit,
+            timeoutMs: 3500,
+          });
+          parsedByLang.set(lang, { rawList: list, parsed });
+        })
+      );
+
+      return { raw, parsedByLang };
+    })();
+
+    // Task 2: In parallel, fetch & download top Reference-Language (e.g. English) subtitle
+    // so if Audio VAD fails/is still buffering, Tier 2 REF-SUB SYNC is ready with 0ms extra delay!
+    const refTask = wantsNonRefLang
+      ? (async () => {
+          try {
+            const refRaw = await fetchUpstreamSubtitles(
+              config.subtitleAddons,
+              type,
+              id,
+              extra,
+              { languages: [refLang], timeoutMs: 3500 }
+            );
+            if (refRaw.length === 0) return { windows: [], info: '' };
+            const parsedRefs = await downloadCandidateSubtitles(refRaw, {
+              limit: 3,
+              timeoutMs: 3200,
+            });
+            const bestRef = pickBestReferenceSubtitle(parsedRefs, extra.filename || '');
+            if (!bestRef) return { windows: [], info: '' };
+            const windows = buildReferenceWindowsFromCues(bestRef.cues);
+            return {
+              windows,
+              info:
+                windows.length > 0
+                  ? `Aligned to ${refLang.toUpperCase()} reference (${windows.length} windows)`
+                  : '',
+            };
+          } catch {
+            return { windows: [], info: '' };
+          }
+        })()
+      : Promise.resolve({ windows: [], info: '' });
+
+    // Task 3: In parallel, locate/wait for live Audio VAD probe (strictly bounded by vadWaitMs)
+    const vadTask = sessionManager.findProbeForSubtitles({
+      id,
+      filename: extra.filename || '',
+      videoSize: Number(extra.videoSize) || 0,
+      waitMs: vadWaitMs,
+    });
+
+    const [targetRes, refRes, probeLookup] = await Promise.all([
+      targetTask,
+      refTask,
+      vadTask,
     ]);
 
-    if (rawCandidates.length === 0) {
+    if (targetRes.raw.length === 0) {
+      sessionManager.logActivity({
+        mediaId: id,
+        lang: config.languages.join(','),
+        mode: 'consensus',
+        reason: `Upstream subtitle addon(s) returned 0 subtitles for ${config.languages.join(', ')} (${Date.now() - reqStartMs}ms)`,
+        scannedCount: 0,
+        vadWindows: 0,
+        rawScore: 0,
+        topScore: 0,
+        topOffsetMs: 0,
+        scaleLabel: '',
+      });
       return sendJson(res, 200, { subtitles: [] });
     }
 
     const probeRecord = probeLookup?.record || null;
     const probeReason = probeLookup?.reason || 'No audio probe available';
     const audioVadWindows = probeRecord?.windows || [];
-
-    // Group raw candidates by language so every configured language gets ranked cleanly
-    const byLang = new Map();
-    for (const c of rawCandidates) {
-      const lang = normalizeLang(c.lang) || 'eng';
-      if (!byLang.has(lang)) byLang.set(lang, []);
-      byLang.get(lang).push(c);
-    }
-
-    // Tier 2 Fallback: If Audio VAD isn't available (e.g. P2P torrent or unwrapped stream)
-    // and user wants translated subtitles (e.g. Turkish), fetch a hash/release-matched
-    // reference subtitle (default: English) to build a 3-window speech-timing reference!
-    let refSubWindows = [];
-    let refSubInfo = '';
-    const refLang = normalizeLang(config.referenceLang || 'eng');
-    const needsRefSub =
-      audioVadWindows.length === 0 &&
-      refLang &&
-      [...byLang.keys()].some((lang) => lang !== refLang);
-
-    if (needsRefSub) {
-      try {
-        const refCandidatesRaw = await fetchUpstreamSubtitles(
-          config.subtitleAddons,
-          type,
-          id,
-          extra,
-          { languages: [refLang], timeoutMs: 6000 }
-        );
-        if (refCandidatesRaw.length > 0) {
-          const parsedRefs = await downloadCandidateSubtitles(refCandidatesRaw, {
-            limit: 4,
-            timeoutMs: 5000,
-          });
-          const bestRef = pickBestReferenceSubtitle(parsedRefs, extra.filename || '');
-          if (bestRef) {
-            refSubWindows = buildReferenceWindowsFromCues(bestRef.cues);
-            if (refSubWindows.length > 0) {
-              refSubInfo = `Aligned to ${refLang.toUpperCase()} reference (${refSubWindows.length} windows)`;
-            }
-          }
-        }
-      } catch {
-        // Ignore reference fetch errors and fall back to consensus
-      }
-    }
-
-    const perLangLimit = Math.max(
-      4,
-      Math.ceil(config.maxCandidates / Math.max(1, byLang.size))
-    );
+    const refSubWindows = refRes?.windows || [];
+    const refSubInfo = refRes?.info || '';
 
     const finalSubtitles = [];
 
-    for (const [lang, langCandidates] of byLang.entries()) {
-      const parsed = await downloadCandidateSubtitles(langCandidates, {
-        limit: perLangLimit,
-      });
-
+    for (const [lang, { rawList, parsed }] of targetRes.parsedByLang.entries()) {
       if (parsed.length === 0) {
-        // Fallback: return raw upstream descriptors if downloads failed
-        for (const raw of langCandidates.slice(0, 5)) {
+        // Fallback: return raw upstream descriptors if SRT downloads failed
+        for (const raw of rawList.slice(0, 5)) {
           finalSubtitles.push({
             id: `submatch-raw-${raw.id || Math.random().toString(36).slice(2, 8)}`,
             url: raw.url,
             lang,
           });
         }
+        sessionManager.logActivity({
+          mediaId: id,
+          lang,
+          mode: 'consensus',
+          reason: `Found ${rawList.length} raw subtitles but SRT download timed out — returned raw list (${Date.now() - reqStartMs}ms)`,
+          scannedCount: 0,
+          vadWindows: 0,
+          rawScore: 0,
+          topScore: 0,
+          topOffsetMs: 0,
+          scaleLabel: '',
+        });
         continue;
       }
 
@@ -357,7 +404,6 @@ export function createAppServer(options = {}) {
 
       if (ranked.length === 0) continue;
 
-      // Pick the best track for #1 auto-synced version
       const bestForSync = [...ranked].sort(
         (a, b) => b.syncPotentialScore - a.syncPotentialScore
       )[0];
@@ -372,7 +418,6 @@ export function createAppServer(options = {}) {
         (isSyncedEngine ? bestForSync.bestScore : bestForSync.finalScore) * 100
       );
 
-      // Serve an auto-synced (and/or TV-banner-annotated) #1 subtitle when enabled
       if (config.autoSyncTop && (needsRetime || config.showTvBanner)) {
         const modeTag =
           bestForSync.mode === 'vad'
@@ -406,7 +451,6 @@ export function createAppServer(options = {}) {
         });
       }
 
-      // Append ranked original tracks so users can still fall back to #2, #3, etc.
       for (let i = 0; i < ranked.length; i++) {
         const item = ranked[i];
         const pct = Math.round(item.rawScore * 100);
@@ -417,11 +461,12 @@ export function createAppServer(options = {}) {
         });
       }
 
+      const elapsedMs = Date.now() - reqStartMs;
       sessionManager.logActivity({
         mediaId: id,
         lang,
         mode: bestForSync.mode,
-        reason,
+        reason: `${reason} (${(elapsedMs / 1000).toFixed(1)}s)`,
         scannedCount: parsed.length,
         vadWindows: activeWindows.length,
         rawScore: bestForSync.rawScore,
@@ -463,6 +508,7 @@ export function createAppServer(options = {}) {
           ffmpegAvailable: isFfmpegAvailable(),
           lanUrls: getLocalLanUrls(portForDisplay),
           recentActivity: sessionManager.getRecentActivity(),
+          recentProbes: sessionManager.getProbeSummaries(),
         });
       }
 

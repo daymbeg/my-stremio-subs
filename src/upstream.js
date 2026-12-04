@@ -105,23 +105,37 @@ export async function fetchUpstreamSubtitles(
 
   const tasks = subtitleAddonUrls.map(async (manifestUrl) => {
     const base = addonBaseUrl(manifestUrl);
-    const suffix = extraPath
-      ? `/subtitles/${encodeURIComponent(type)}/${encodeURIComponent(id)}/${extraPath}.json`
-      : `/subtitles/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json`;
-    const url = `${base}${suffix}`;
+    const simpleUrl = `${base}/subtitles/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json`;
+    const fullUrl = extraPath
+      ? `${base}/subtitles/${encodeURIComponent(type)}/${encodeURIComponent(id)}/${extraPath}.json`
+      : simpleUrl;
+
+    let subs = [];
     try {
-      const data = await fetchJson(url, timeoutMs);
-      const subs = Array.isArray(data?.subtitles) ? data.subtitles : [];
-      return subs.map((s) => ({
-        id: String(s.id || ''),
-        url: String(s.url || ''),
-        lang: normalizeLang(s.lang) || String(s.lang || 'eng').toLowerCase(),
-        hint: String(s.title || s.name || s.filename || s.id || ''),
-        sourceAddon: base,
-      }));
+      const data = await fetchJson(fullUrl, timeoutMs);
+      subs = Array.isArray(data?.subtitles) ? data.subtitles : [];
     } catch {
-      return [];
+      subs = [];
     }
+
+    // If querying with extra args failed or returned empty (e.g. strict addon choking on
+    // a wrapped filename/hash), retry with the clean IMDB-only endpoint!
+    if (subs.length === 0 && extraPath) {
+      try {
+        const fallbackData = await fetchJson(simpleUrl, timeoutMs);
+        subs = Array.isArray(fallbackData?.subtitles) ? fallbackData.subtitles : [];
+      } catch {
+        subs = [];
+      }
+    }
+
+    return subs.map((s) => ({
+      id: String(s.id || ''),
+      url: String(s.url || ''),
+      lang: normalizeLang(s.lang) || String(s.lang || 'eng').toLowerCase(),
+      hint: String(s.title || s.name || s.filename || s.id || ''),
+      sourceAddon: base,
+    }));
   });
 
   const all = (await Promise.all(tasks)).flat();

@@ -524,12 +524,27 @@ export function renderConfigurePage({
         const res = await fetch('/api/status');
         const data = await res.json();
         const list = data.recentActivity || [];
-        if (list.length === 0) {
+        const probes = data.recentProbes || [];
+        if (list.length === 0 && probes.length === 0) {
           els.activityList.innerHTML = '<em style="color:var(--muted);font-size:13px;">No subtitle matches yet. Play a movie or episode in Stremio to see live VAD scores here.</em>';
           return;
         }
         const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-        els.activityList.innerHTML = list.slice(0, 10).map((item) => {
+        let html = '';
+        if (probes.length > 0) {
+          html += '<div class="activity-item" style="border-color:rgba(139,92,246,0.35);">' +
+            '<strong>Audio Probes:</strong> ' +
+            probes.slice(0, 4).map((p) => {
+              const st = p.status === 'ready'
+                ? '<span style="color:var(--ok)">ready (' + p.windows + 'w)</span>'
+                : p.status === 'probing'
+                ? '<span style="color:var(--accent-2)">probing...</span>'
+                : '<span style="color:var(--danger)">' + esc(p.status) + (p.error ? ': ' + esc(p.error) : '') + '</span>';
+              return '<code>' + esc(p.id) + '</code> ' + st;
+            }).join(' &nbsp;|&nbsp; ') +
+            '</div>';
+        }
+        html += list.slice(0, 10).map((item) => {
           const pill = item.mode === 'vad'
             ? '<span class="pill pill-vad">AUDIO VAD</span>'
             : item.mode === 'ref-sub'
@@ -550,6 +565,7 @@ export function renderConfigurePage({
             reasonHtml +
             '</div>';
         }).join('');
+        els.activityList.innerHTML = html;
       } catch {
         // ignore transient network errors
       }

@@ -12,20 +12,19 @@ import { detectVoiceActivity, VAD_SAMPLE_RATE } from './vad.js';
 
 const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
 
-// Fast 25-second windows probed in parallel:
-// Window 1 (early) + Window 2 (mid) run together so both finish quickly AND enable
-// framerate drift detection (23.976 <-> 25 fps).
+// Fast 18-second windows probed in parallel so Window 1 finishes inside Stremio's
+// subtitle timeout even on free cloud CPUs, while Window 2 catches FPS drift.
 const DEFAULT_WINDOWS_MOVIE = [
-  { startSec: 180, durationSec: 25 },
-  { startSec: 900, durationSec: 25 },
+  { startSec: 180, durationSec: 18 },
+  { startSec: 900, durationSec: 18 },
 ];
 
 const DEFAULT_WINDOWS_SERIES = [
-  { startSec: 120, durationSec: 25 },
-  { startSec: 600, durationSec: 25 },
+  { startSec: 120, durationSec: 18 },
+  { startSec: 600, durationSec: 18 },
 ];
 
-const FALLBACK_EARLY_WINDOW = { startSec: 20, durationSec: 25 };
+const FALLBACK_EARLY_WINDOW = { startSec: 20, durationSec: 18 };
 
 let cachedFfmpegAvailable = null;
 
@@ -61,14 +60,14 @@ export function extractAudioWindowPcm(
 
     if (/^https?:\/\//i.test(streamUrl)) {
       args.push(
+        '-user_agent',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         '-reconnect',
         '1',
         '-reconnect_streamed',
         '1',
         '-reconnect_delay_max',
-        '2',
-        '-rw_timeout',
-        '10000000'
+        '2'
       );
       const headerLines = Object.entries(headers || {})
         .filter(([k, v]) => k && v)
@@ -81,9 +80,9 @@ export function extractAudioWindowPcm(
     // Fast probe flags + -ss BEFORE -i so ffmpeg uses HTTP byte-range seeking
     args.push(
       '-analyzeduration',
-      '1500000',
+      '800000',
       '-probesize',
-      '1500000',
+      '800000',
       '-ss',
       String(Math.max(0, startSec)),
       '-t',
@@ -397,21 +396,23 @@ export class SessionProbeManager {
   }
 
   /**
-   * Locate the active VAD probe for an incoming /subtitles request, handling
-   * the Stremio race condition where /subtitles arrives right before /play/:token.
+   * Locate the active VAD probe for an incoming /subtitles request, bounded
+   * strictly by `waitMs` TOTAL (never exceeds Stremio's subtitle timeout).
    * Returns `{ record, reason }`.
    */
-  async findProbeForSubtitles({ id, filename = '', videoSize = 0, waitMs = 9500 }) {
+  async findProbeForSubtitles({ id, filename = '', videoSize = 0, waitMs = 4200 }) {
+    const startMs = Date.now();
     let candidates = this.recentByMediaId.get(id);
 
-    // If no /play/:token hit yet, check if we recently listed HTTP [VAD] streams for this ID.
-    // Wait up to 2.5s in case Google TV requested /subtitles slightly before /play/:token!
+    // If no /play/:token hit yet, wait briefly (at most 1200ms) in case Google TV
+    // sent /subtitles right before /play/:token.
     if (!candidates || candidates.length === 0) {
       const listing = this.streamListingByMediaId.get(id);
       const recentlyListedHttp =
         listing && listing.httpCount > 0 && Date.now() - listing.listedAt < 10 * 60 * 1000;
 
       if (recentlyListedHttp) {
+        const playWaitBudget = Math.min(1200, Math.max(200, Math.floor(waitMs * 0.35)));
         const waitedRecord = await new Promise((resolve) => {
           const timer = setTimeout(() => {
             const list = this.playWaiters.get(id) || [];
@@ -420,7 +421,7 @@ export class SessionProbeManager {
               list.filter((fn) => fn !== onPlay)
             );
             resolve(null);
-          }, 2500);
+          }, playWaitBudget);
 
           const onPlay = (rec) => {
             clearTimeout(timer);
@@ -468,13 +469,26 @@ export class SessionProbeManager {
     chosen.lastAccessAt = Date.now();
 
     if (chosen.status === 'probing') {
-      // Wait for full parallel completion OR deadline (whichever comes first)
-      const deadline = new Promise((resolve) => setTimeout(resolve, waitMs));
-      await Promise.race([chosen.donePromise, deadline]);
+      const remaining = Math.max(0, waitMs - (Date.now() - startMs));
+      if (remaining > 50) {
+        // Wait for at least the first window (or full completion) inside our strict budget
+        const deadline = new Promise((resolve) => setTimeout(resolve, remaining));
+        await Promise.race([chosen.firstWindowPromise, chosen.donePromise, deadline]);
+        // If window 1 arrived with time to spare, give window 2 up to 800ms extra
+        if (chosen.windows.length === 1 && chosen.status === 'probing') {
+          const bonus = Math.min(800, Math.max(0, waitMs - (Date.now() - startMs)));
+          if (bonus > 50) {
+            await Promise.race([
+              chosen.donePromise,
+              new Promise((resolve) => setTimeout(resolve, bonus)),
+            ]);
+          }
+        }
+      }
     }
 
     if (chosen.windows.length > 0) {
-      return { record: chosen, reason: `Audio VAD ready (${chosen.windows.length} windows)` };
+      return { record: chosen, reason: `Audio VAD ready (${chosen.windows.length} window${chosen.windows.length > 1 ? 's' : ''})` };
     }
 
     if (chosen.status === 'failed' && chosen.error) {
@@ -483,8 +497,22 @@ export class SessionProbeManager {
 
     return {
       record: chosen,
-      reason: 'Audio probe still running or returned silence (re-open subtitles in 5s)',
+      reason: 'Audio probe still buffering in background (re-open Subtitles in 5s for VAD)',
     };
+  }
+
+  getProbeSummaries() {
+    const out = [];
+    for (const rec of this.probes.values()) {
+      out.push({
+        id: rec.id,
+        status: rec.status,
+        windows: rec.windows.length,
+        error: rec.error || '',
+        ageSec: Math.round((Date.now() - rec.createdAt) / 1000),
+      });
+    }
+    return out.slice(-8).reverse();
   }
 
   logActivity(entry) {

@@ -90,49 +90,65 @@ export async function fetchUpstreamStreams(streamAddonUrls, type, id, timeoutMs 
 
 /**
  * Fetch candidate subtitle descriptors from all configured upstream subtitle addons.
+ * Optionally attaches diagnostics onto `diagOut` (if provided) so callers can see
+ * exact upstream errors or unexpected language codes.
  */
 export async function fetchUpstreamSubtitles(
   subtitleAddonUrls,
   type,
   id,
   extra = {},
-  { languages = [], timeoutMs = 8000 } = {}
+  { languages = [], timeoutMs = 6500, diagOut = null } = {}
 ) {
   if (!subtitleAddonUrls || subtitleAddonUrls.length === 0) return [];
 
   const extraPath = encodeExtraArgs(extra);
   const langSet = new Set(languages.map(normalizeLang).filter(Boolean));
+  const errors = [];
 
   const tasks = subtitleAddonUrls.map(async (manifestUrl) => {
     const base = addonBaseUrl(manifestUrl);
+    const host = (() => {
+      try {
+        return new URL(base).host;
+      } catch {
+        return base;
+      }
+    })();
     const simpleUrl = `${base}/subtitles/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json`;
     const fullUrl = extraPath
       ? `${base}/subtitles/${encodeURIComponent(type)}/${encodeURIComponent(id)}/${extraPath}.json`
       : simpleUrl;
 
     let subs = [];
+    let firstErr = '';
     try {
       const data = await fetchJson(fullUrl, timeoutMs);
       subs = Array.isArray(data?.subtitles) ? data.subtitles : [];
-    } catch {
+    } catch (err) {
+      firstErr = err?.name === 'AbortError' ? 'timeout' : (err?.message || 'fetch error');
       subs = [];
     }
 
-    // If querying with extra args failed or returned empty (e.g. strict addon choking on
-    // a wrapped filename/hash), retry with the clean IMDB-only endpoint!
+    // If querying with extra args failed or returned empty, retry with clean IMDB-only endpoint
     if (subs.length === 0 && extraPath) {
       try {
         const fallbackData = await fetchJson(simpleUrl, timeoutMs);
         subs = Array.isArray(fallbackData?.subtitles) ? fallbackData.subtitles : [];
-      } catch {
+      } catch (err) {
+        const errMsg = err?.name === 'AbortError' ? 'timeout' : (err?.message || 'fetch error');
+        errors.push(`${host}: ${errMsg}`);
         subs = [];
       }
+    } else if (subs.length === 0 && firstErr) {
+      errors.push(`${host}: ${firstErr}`);
     }
 
     return subs.map((s) => ({
       id: String(s.id || ''),
       url: String(s.url || ''),
       lang: normalizeLang(s.lang) || String(s.lang || 'eng').toLowerCase(),
+      rawLang: String(s.lang || ''),
       hint: String(s.title || s.name || s.filename || s.id || ''),
       sourceAddon: base,
     }));
@@ -143,11 +159,22 @@ export async function fetchUpstreamSubtitles(
   // Deduplicate by URL and optionally filter by requested language(s)
   const seenUrls = new Set();
   const filtered = [];
+  const otherLangs = new Set();
   for (const sub of all) {
     if (!sub.url || seenUrls.has(sub.url)) continue;
-    if (langSet.size > 0 && !langSet.has(sub.lang)) continue;
+    if (langSet.size > 0 && !langSet.has(sub.lang)) {
+      if (sub.rawLang) otherLangs.add(sub.rawLang);
+      continue;
+    }
     seenUrls.add(sub.url);
     filtered.push(sub);
+  }
+
+  if (diagOut && typeof diagOut === 'object') {
+    diagOut.totalReturned = all.length;
+    diagOut.matchedCount = filtered.length;
+    diagOut.errors = errors;
+    diagOut.sampleOtherLangs = [...otherLangs].slice(0, 8);
   }
 
   return filtered;

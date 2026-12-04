@@ -250,10 +250,12 @@ export function createAppServer(options = {}) {
       config.languages.some((l) => normalizeLang(l) !== refLang);
 
     // Task 1: Fetch & download user's target-language subtitles immediately
+    const targetDiag = {};
     const targetTask = (async () => {
       const raw = await fetchUpstreamSubtitles(config.subtitleAddons, type, id, extra, {
         languages: config.languages,
-        timeoutMs: 3800,
+        timeoutMs: 6500,
+        diagOut: targetDiag,
       });
       if (raw.length === 0) return { raw: [], parsedByLang: new Map() };
 
@@ -274,7 +276,7 @@ export function createAppServer(options = {}) {
         [...byLang.entries()].map(async ([lang, list]) => {
           const parsed = await downloadCandidateSubtitles(list, {
             limit: perLangLimit,
-            timeoutMs: 3500,
+            timeoutMs: 5500,
           });
           parsedByLang.set(lang, { rawList: list, parsed });
         })
@@ -293,12 +295,12 @@ export function createAppServer(options = {}) {
               type,
               id,
               extra,
-              { languages: [refLang], timeoutMs: 3500 }
+              { languages: [refLang], timeoutMs: 5500 }
             );
             if (refRaw.length === 0) return { windows: [], info: '' };
             const parsedRefs = await downloadCandidateSubtitles(refRaw, {
               limit: 3,
-              timeoutMs: 3200,
+              timeoutMs: 4500,
             });
             const bestRef = pickBestReferenceSubtitle(parsedRefs, extra.filename || '');
             if (!bestRef) return { windows: [], info: '' };
@@ -331,11 +333,18 @@ export function createAppServer(options = {}) {
     ]);
 
     if (targetRes.raw.length === 0) {
+      const errDetail =
+        targetDiag.errors && targetDiag.errors.length > 0
+          ? `Errors: ${targetDiag.errors.join('; ')}`
+          : targetDiag.totalReturned > 0
+          ? `Upstream returned ${targetDiag.totalReturned} subs in other langs (${(targetDiag.sampleOtherLangs || []).join(', ')}) but 0 for ${config.languages.join(', ')}`
+          : `Upstream subtitle addon(s) returned 0 subtitles`;
+
       sessionManager.logActivity({
         mediaId: id,
         lang: config.languages.join(','),
         mode: 'consensus',
-        reason: `Upstream subtitle addon(s) returned 0 subtitles for ${config.languages.join(', ')} (${Date.now() - reqStartMs}ms)`,
+        reason: `${errDetail} (${((Date.now() - reqStartMs) / 1000).toFixed(1)}s)`,
         scannedCount: 0,
         vadWindows: 0,
         rawScore: 0,

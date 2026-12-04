@@ -19,7 +19,11 @@ import {
 } from './config.js';
 import { formatRetimedSrt, parseSubtitle } from './srt.js';
 import { isFfmpegAvailable, SessionProbeManager } from './audioProbe.js';
-import { rankSubtitleCandidates } from './matcher.js';
+import {
+  buildReferenceWindowsFromCues,
+  pickBestReferenceSubtitle,
+  rankSubtitleCandidates,
+} from './matcher.js';
 import {
   downloadCandidateSubtitles,
   fetchUpstreamStreams,
@@ -167,11 +171,15 @@ export function createAppServer(options = {}) {
     const origin = getPublicOrigin(req);
     const upstreamStreams = await fetchUpstreamStreams(config.streamAddons, type, id);
 
+    let httpCount = 0;
+    let p2pCount = 0;
+
     const wrapped = upstreamStreams.map((stream) => {
       const { _sourceAddon, ...cleanStream } = stream;
 
       // Only wrap direct HTTP/HTTPS URL streams (Debrid, HTTP, WebDAV, direct media)
       if (typeof cleanStream.url === 'string' && /^https?:\/\//i.test(cleanStream.url)) {
+        httpCount++;
         const hints = cleanStream.behaviorHints || {};
         const headers = hints.proxyHeaders?.request || {};
         const token = sessionManager.registerStreamToken({
@@ -191,10 +199,12 @@ export function createAppServer(options = {}) {
         };
       }
 
+      if (cleanStream.infoHash) p2pCount++;
       // Pass through P2P infoHash / externalUrl streams untouched
       return cleanStream;
     });
 
+    sessionManager.recordStreamListing(id, { httpCount, p2pCount });
     return sendJson(res, 200, { streams: wrapped }, 'no-store');
   }
 
@@ -232,7 +242,7 @@ export function createAppServer(options = {}) {
     const origin = getPublicOrigin(req);
 
     // Fetch candidate subtitle descriptors & locate active audio VAD probe in parallel
-    const [rawCandidates, probeRecord] = await Promise.all([
+    const [rawCandidates, probeLookup] = await Promise.all([
       fetchUpstreamSubtitles(config.subtitleAddons, type, id, extra, {
         languages: config.languages,
       }),
@@ -248,7 +258,9 @@ export function createAppServer(options = {}) {
       return sendJson(res, 200, { subtitles: [] });
     }
 
-    const vadWindows = probeRecord?.windows || [];
+    const probeRecord = probeLookup?.record || null;
+    const probeReason = probeLookup?.reason || 'No audio probe available';
+    const audioVadWindows = probeRecord?.windows || [];
 
     // Group raw candidates by language so every configured language gets ranked cleanly
     const byLang = new Map();
@@ -256,6 +268,44 @@ export function createAppServer(options = {}) {
       const lang = normalizeLang(c.lang) || 'eng';
       if (!byLang.has(lang)) byLang.set(lang, []);
       byLang.get(lang).push(c);
+    }
+
+    // Tier 2 Fallback: If Audio VAD isn't available (e.g. P2P torrent or unwrapped stream)
+    // and user wants translated subtitles (e.g. Turkish), fetch a hash/release-matched
+    // reference subtitle (default: English) to build a 3-window speech-timing reference!
+    let refSubWindows = [];
+    let refSubInfo = '';
+    const refLang = normalizeLang(config.referenceLang || 'eng');
+    const needsRefSub =
+      audioVadWindows.length === 0 &&
+      refLang &&
+      [...byLang.keys()].some((lang) => lang !== refLang);
+
+    if (needsRefSub) {
+      try {
+        const refCandidatesRaw = await fetchUpstreamSubtitles(
+          config.subtitleAddons,
+          type,
+          id,
+          extra,
+          { languages: [refLang], timeoutMs: 6000 }
+        );
+        if (refCandidatesRaw.length > 0) {
+          const parsedRefs = await downloadCandidateSubtitles(refCandidatesRaw, {
+            limit: 4,
+            timeoutMs: 5000,
+          });
+          const bestRef = pickBestReferenceSubtitle(parsedRefs, extra.filename || '');
+          if (bestRef) {
+            refSubWindows = buildReferenceWindowsFromCues(bestRef.cues);
+            if (refSubWindows.length > 0) {
+              refSubInfo = `Aligned to ${refLang.toUpperCase()} reference (${refSubWindows.length} windows)`;
+            }
+          }
+        }
+      } catch {
+        // Ignore reference fetch errors and fall back to consensus
+      }
     }
 
     const perLangLimit = Math.max(
@@ -282,8 +332,24 @@ export function createAppServer(options = {}) {
         continue;
       }
 
+      // Choose Tier 1 (Audio VAD) -> Tier 2 (Reference Subtitle) -> Tier 3 (Consensus)
+      let activeWindows = [];
+      let referenceMode = 'vad';
+      let reason = probeReason;
+
+      if (audioVadWindows.length > 0) {
+        activeWindows = audioVadWindows;
+        referenceMode = 'vad';
+        reason = probeReason;
+      } else if (refSubWindows.length > 0 && lang !== refLang) {
+        activeWindows = refSubWindows;
+        referenceMode = 'ref-sub';
+        reason = `${refSubInfo} • Audio skipped: ${probeReason}`;
+      }
+
       const ranked = rankSubtitleCandidates(parsed, {
-        vadWindows,
+        vadWindows: activeWindows,
+        referenceMode,
         videoFilename: extra.filename || '',
         maxShiftSec: config.maxShiftSec,
         detectFpsDrift: config.detectFpsDrift,
@@ -296,33 +362,39 @@ export function createAppServer(options = {}) {
         (a, b) => b.syncPotentialScore - a.syncPotentialScore
       )[0];
 
+      const isSyncedEngine = bestForSync.mode === 'vad' || bestForSync.mode === 'ref-sub';
       const needsRetime =
-        bestForSync.mode === 'vad' &&
+        isSyncedEngine &&
         (Math.abs(bestForSync.bestOffsetMs) >= 300 ||
           Math.abs(bestForSync.bestScale - 1.0) > 0.0005);
 
       const topPct = Math.round(
-        (bestForSync.mode === 'vad' ? bestForSync.bestScore : bestForSync.finalScore) * 100
+        (isSyncedEngine ? bestForSync.bestScore : bestForSync.finalScore) * 100
       );
 
       // Serve an auto-synced (and/or TV-banner-annotated) #1 subtitle when enabled
       if (config.autoSyncTop && (needsRetime || config.showTvBanner)) {
-        const modeTag = bestForSync.mode === 'vad' ? 'SubMatch VAD' : 'SubMatch';
-        const syncDesc =
+        const modeTag =
           bestForSync.mode === 'vad'
-            ? formatOffsetLabel(bestForSync.bestOffsetMs) +
-              (Math.abs(bestForSync.bestScale - 1.0) > 0.0005
-                ? ` • ${bestForSync.scaleLabel}`
-                : '')
-            : 'best consensus match';
+            ? 'SubMatch VAD'
+            : bestForSync.mode === 'ref-sub'
+            ? `SubMatch Ref-${refLang.toUpperCase()}`
+            : 'SubMatch';
+
+        const syncDesc = isSyncedEngine
+          ? formatOffsetLabel(bestForSync.bestOffsetMs) +
+            (Math.abs(bestForSync.bestScale - 1.0) > 0.0005
+              ? ` • ${bestForSync.scaleLabel}`
+              : '')
+          : 'consensus only (no audio/ref)';
 
         const bannerText = config.showTvBanner
           ? `[${modeTag} • ${topPct}% match • ${syncDesc}]`
           : '';
 
         const retimedSrt = formatRetimedSrt(bestForSync.cues, {
-          shiftMs: bestForSync.mode === 'vad' ? bestForSync.bestOffsetMs : 0,
-          scale: bestForSync.mode === 'vad' ? bestForSync.bestScale : 1.0,
+          shiftMs: isSyncedEngine ? bestForSync.bestOffsetMs : 0,
+          scale: isSyncedEngine ? bestForSync.bestScale : 1.0,
           bannerText,
         });
 
@@ -349,9 +421,11 @@ export function createAppServer(options = {}) {
         mediaId: id,
         lang,
         mode: bestForSync.mode,
+        reason,
         scannedCount: parsed.length,
-        vadWindows: vadWindows.length,
-        topScore: bestForSync.mode === 'vad' ? bestForSync.bestScore : bestForSync.finalScore,
+        vadWindows: activeWindows.length,
+        rawScore: bestForSync.rawScore,
+        topScore: isSyncedEngine ? bestForSync.bestScore : bestForSync.finalScore,
         topOffsetMs: bestForSync.bestOffsetMs,
         scaleLabel: bestForSync.scaleLabel,
       });

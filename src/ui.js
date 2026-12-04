@@ -247,7 +247,9 @@ export function renderConfigurePage({
       margin-right: 6px;
     }
     .pill-vad { background: rgba(52, 211, 153, 0.2); color: #6ee7b7; }
+    .pill-ref { background: rgba(34, 211, 238, 0.2); color: #67e8f9; }
     .pill-cons { background: rgba(251, 191, 36, 0.2); color: #fde68a; }
+    .activity-reason { color: var(--muted); font-size: 11.5px; margin-top: 4px; }
     code {
       background: rgba(148, 163, 184, 0.15);
       padding: 2px 6px;
@@ -336,8 +338,8 @@ export function renderConfigurePage({
           <input type="number" id="maxCandidates" min="3" max="25" />
         </div>
         <div>
-          <label for="maxShiftSec">Max Sync Offset Search (± seconds, 5–60)</label>
-          <input type="number" id="maxShiftSec" min="5" max="60" />
+          <label for="maxShiftSec">Max Sync Offset Search (± seconds, 5–90)</label>
+          <input type="number" id="maxShiftSec" min="5" max="90" />
         </div>
       </div>
     </div>
@@ -372,14 +374,15 @@ export function renderConfigurePage({
 
     const state = {
       languages: [...(INITIAL.languages || ['eng'])],
+      referenceLang: INITIAL.referenceLang || 'eng',
       streamAddons: [...(INITIAL.streamAddons || [])],
       subtitleAddons: [...(INITIAL.subtitleAddons || [])],
       autoSyncTop: Boolean(INITIAL.autoSyncTop),
       showTvBanner: Boolean(INITIAL.showTvBanner),
       detectFpsDrift: Boolean(INITIAL.detectFpsDrift),
       maxCandidates: Number(INITIAL.maxCandidates || 12),
-      maxShiftSec: Number(INITIAL.maxShiftSec || 20),
-      probeWaitMs: Number(INITIAL.probeWaitMs || 6500),
+      maxShiftSec: Number(INITIAL.maxShiftSec || 45),
+      probeWaitMs: Number(INITIAL.probeWaitMs || 9500),
     };
 
     const els = {
@@ -468,7 +471,7 @@ export function renderConfigurePage({
       state.showTvBanner = els.showTvBanner.checked;
       state.detectFpsDrift = els.detectFpsDrift.checked;
       state.maxCandidates = Math.max(3, Math.min(25, Number(els.maxCandidates.value) || 12));
-      state.maxShiftSec = Math.max(5, Math.min(60, Number(els.maxShiftSec.value) || 20));
+      state.maxShiftSec = Math.max(5, Math.min(90, Number(els.maxShiftSec.value) || 45));
       renderLangChips();
       updateManifestLink();
     }
@@ -529,14 +532,22 @@ export function renderConfigurePage({
         els.activityList.innerHTML = list.slice(0, 10).map((item) => {
           const pill = item.mode === 'vad'
             ? '<span class="pill pill-vad">AUDIO VAD</span>'
+            : item.mode === 'ref-sub'
+            ? '<span class="pill pill-ref">REF-SUB SYNC</span>'
             : '<span class="pill pill-cons">CONSENSUS</span>';
+          const rawPct = Math.round((item.rawScore ?? item.topScore ?? 0) * 100);
           const pct = Math.round((item.topScore || 0) * 100);
+          const scoreText = (item.mode === 'vad' || item.mode === 'ref-sub') && pct > rawPct + 2
+            ? rawPct + '% &rarr; <strong>' + pct + '%</strong>'
+            : '<strong>' + pct + '%</strong>';
           const shift = item.topOffsetMs ? ((item.topOffsetMs > 0 ? '+' : '') + (item.topOffsetMs / 1000).toFixed(1) + 's') : '0.0s';
+          const reasonHtml = item.reason ? '<div class="activity-reason">' + esc(item.reason) + '</div>' : '';
           return '<div class="activity-item">' +
             pill +
             '<strong>' + esc(item.mediaId) + '</strong> (' + esc(item.lang) + ') &bull; ' +
             'Scanned ' + Number(item.scannedCount || 0) + ' subs &bull; ' +
-            'Best: <strong>' + pct + '%</strong> (shift ' + esc(shift) + (item.scaleLabel && item.scaleLabel !== '1.0x (native)' ? ', ' + esc(item.scaleLabel) : '') + ')' +
+            'Match: ' + scoreText + ' (shift ' + shift + (item.scaleLabel && item.scaleLabel !== '1.0x (native)' ? ', ' + esc(item.scaleLabel) : '') + ')' +
+            reasonHtml +
             '</div>';
         }).join('');
       } catch {

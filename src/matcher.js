@@ -2,12 +2,14 @@
  * Subtitle-to-Conversation Speech-Timing Matcher & Sync Estimator.
  *
  * Compares candidate subtitles against:
- *   1. Live Audio Voice Activity Detection (VAD) timelines (primary mode)
- *      - Works across ANY language pair (e.g., Japanese/English audio + Arabic/Hebrew/Spanish subs)
- *      - Computes zero-offset speech match score AND searches optimal time offset (±maxShiftSec)
- *      - Detects cinema/PAL framerate drift (23.976 fps vs 25 fps vs 24 fps) across multiple windows
- *   2. Inter-subtitle timing consensus + release filename intelligence (fallback mode when
- *      no audio probe is available, e.g., unwrapped P2P torrents or subtitle-only install)
+ *   1. Live Audio Voice Activity Detection (VAD) timelines (Tier 1)
+ *      - Works across ANY language pair (e.g. English/Japanese audio + Turkish/Arabic/Hebrew subs)
+ *      - Fast coarse-to-fine offset sweep (±45s default, up to ±90s) at 100ms resolution
+ *      - Detects cinema/PAL framerate drift (23.976 <-> 25 fps, 24 <-> 23.976 fps)
+ *   2. Reference-Subtitle Timing Sync (Tier 2 — ideal for P2P torrents & translated subs)
+ *      - Uses the hash/release-matched original-language subtitle (e.g. English) for the exact
+ *        playing video file as a 3-window speech-timing reference to rank & auto-sync translated subs!
+ *   3. Inter-subtitle timing consensus + release filename intelligence (Tier 3 fallback)
  */
 
 import { cuesToTimeline, FRAMES_PER_SEC } from './srt.js';
@@ -22,10 +24,8 @@ export const CANDIDATE_SCALES = [
 ];
 
 /**
- * Dilate a binary 10 Hz timeline by `radius` frames (e.g., radius=2 -> ±200ms)
- * into a soft-edge Float32Array where exact overlap = 1.0 and ±100–200ms edge
- * overlap gets partial credit. This reflects natural subtitle reading padding
- * where cues often start 150ms early or linger 300ms after a spoken sentence.
+ * Dilate a binary 10 Hz timeline by ±200ms into a soft-edge Float32Array so
+ * natural subtitle reading padding doesn't unfairly penalize true matches.
  */
 function buildSoftTimeline(binaryFrames) {
   const n = binaryFrames.length;
@@ -43,15 +43,10 @@ function buildSoftTimeline(binaryFrames) {
 }
 
 /**
- * Compute alignment score (0..1) between a soft VAD timeline and a slice of
+ * Compute alignment score (0..1) between a soft reference timeline and a slice of
  * a soft subtitle timeline starting at `subOffset`.
- *
- * Combines:
- *   - Soft Dice / F1 overlap (rewards placing subtitle text during speech)
- *   - Centered Pearson correlation (penalizes "always-on" subtitles and rewards
- *     matching exact pause/dialogue rhythms)
  */
-function computeWindowOverlap(vadSoft, subSoftExt, subOffset, length) {
+function computeWindowOverlap(refSoft, subSoftExt, subOffset, length) {
   let sumV = 0;
   let sumS = 0;
   let sumVS = 0;
@@ -60,7 +55,7 @@ function computeWindowOverlap(vadSoft, subSoftExt, subOffset, length) {
   let softMinSum = 0;
 
   for (let i = 0; i < length; i++) {
-    const v = vadSoft[i];
+    const v = refSoft[i];
     const s = subSoftExt[subOffset + i];
     sumV += v;
     sumS += s;
@@ -70,7 +65,6 @@ function computeWindowOverlap(vadSoft, subSoftExt, subOffset, length) {
     softMinSum += v < s ? v : s;
   }
 
-  // Need some actual activity in both audio and subtitle to score reliably
   if (sumV < 5 || sumS < 5) {
     return { score: 0, f1: 0, corr: 0, weight: 0 };
   }
@@ -85,29 +79,90 @@ function computeWindowOverlap(vadSoft, subSoftExt, subOffset, length) {
   const denom = Math.sqrt(varV * varS);
   const corr = denom > 1e-6 ? Math.max(0, cov / denom) : 0;
 
-  // Weighted blend: both speech-interval overlap AND speech/pause rhythm correlation
   const score = 0.58 * f1 + 0.42 * corr;
-  // Weight windows that have more dialogue higher than quiet action scenes
   const weight = Math.min(1, sumV / (length * 0.25));
 
   return { score, f1, corr, weight };
 }
 
 /**
- * Evaluate a single candidate subtitle against one or more audio VAD windows.
+ * Build 3 spaced 120-second speech-timing reference windows from a trusted
+ * reference subtitle (e.g., hash-matched English subtitle for the playing file).
+ */
+export function buildReferenceWindowsFromCues(refCues) {
+  if (!refCues || refCues.length < 10) return [];
+  const speech = refCues.filter((c) => c.isSpeech);
+  if (speech.length < 8) return [];
+
+  const firstSec = speech[0].startMs / 1000;
+  const lastSec = speech[speech.length - 1].endMs / 1000;
+  const span = lastSec - firstSec;
+  if (span < 120) {
+    const startSec = Math.max(0, Math.floor(firstSec));
+    const durationSec = Math.min(120, Math.max(30, Math.ceil(span)));
+    return [
+      {
+        startSec,
+        durationSec,
+        frames: cuesToTimeline(speech, startSec, durationSec, { speechOnly: true }),
+      },
+    ];
+  }
+
+  const fractions = [0.15, 0.48, 0.78];
+  const windowDur = Math.min(120, Math.max(45, Math.floor(span * 0.12)));
+
+  return fractions.map((frac) => {
+    const startSec = Math.max(0, Math.floor(firstSec + span * frac - windowDur * 0.5));
+    return {
+      startSec,
+      durationSec: windowDur,
+      frames: cuesToTimeline(speech, startSec, windowDur, { speechOnly: true }),
+    };
+  });
+}
+
+/**
+ * Pick the most trustworthy reference subtitle from upstream results (e.g. English).
+ * Upstream addons like OpenSubtitles v3 place exact videoHash matches first, so we
+ * combine upstream rank order, filename similarity, and peer consensus.
+ */
+export function pickBestReferenceSubtitle(refCandidates, videoFilename = '') {
+  const valid = (refCandidates || []).filter((c) => c.cues && c.cues.length >= 10);
+  if (valid.length === 0) return null;
+  if (valid.length === 1) return valid[0];
+
+  const consensus = computeConsensusScores(valid);
+  let best = valid[0];
+  let bestScore = -1;
+
+  for (let i = 0; i < valid.length; i++) {
+    const c = valid[i];
+    // Strong prior for #1 (OpenSubtitles puts exact videoHash matches at index 0)
+    const rankPrior = 1 / (1 + i * 0.6);
+    const fnScore = scoreFilenameMatch(videoFilename, c.hint || c.id || c.url);
+    const hashBonus = /m=h|hash/i.test(String(c.url || '') + ' ' + String(c.id || '')) ? 0.2 : 0;
+    const score = 0.45 * rankPrior + 0.30 * fnScore + 0.25 * consensus[i] + hashBonus;
+    if (score > bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Evaluate a single candidate subtitle against one or more speech-timing reference
+ * windows (either from live Audio VAD or from a hash-matched Reference Subtitle).
  *
- * Returns:
- *   - rawScore (0..1): how well this subtitle ALREADY matches the audio at 0ms offset
- *   - bestScore (0..1): best match score achievable after shifting (and optional FPS scaling)
- *   - bestOffsetMs: shift to add to cue timestamps so they lock onto the voices
- *   - bestScale: framerate scale factor (1.0 unless drift is detected across >=2 windows)
- *   - scaleLabel: human-readable scale description
- *   - windowCount: how many VAD windows contributed
+ * Uses a fast 2-stage coarse-to-fine sweep (0.5s coarse across ±maxShiftSec, then
+ * 0.1s fine refinement around the top 4 coarse peaks) so ±45s–±90s searches run in ~10ms.
  */
 export function matchSubtitleToVad(
   cues,
   vadWindows,
-  { maxShiftSec = 20, detectFpsDrift = true } = {}
+  { maxShiftSec = 45, detectFpsDrift = true } = {}
 ) {
   if (!cues || cues.length === 0 || !vadWindows || vadWindows.length === 0) {
     return {
@@ -128,7 +183,6 @@ export function matchSubtitleToVad(
     soft: buildSoftTimeline(w.frames),
   }));
 
-  // Only search non-1.0 FPS scales when we have >= 2 spaced windows (> 3 minutes apart)
   const spanSec =
     preparedVad.length >= 2
       ? Math.max(...preparedVad.map((w) => w.startSec)) -
@@ -149,7 +203,6 @@ export function matchSubtitleToVad(
   };
 
   for (const scaleSpec of scalesToTest) {
-    // Rasterize extended subtitle timelines once per window for this scale
     const subTimelines = preparedVad.map((w) => {
       const extStart = w.startSec - maxShiftSec;
       const extDur = w.durationSec + 2 * maxShiftSec;
@@ -161,10 +214,7 @@ export function matchSubtitleToVad(
       return buildSoftTimeline(bin);
     });
 
-    // Sweep all candidate integer-frame shifts k in [-maxShiftFrames, +maxShiftFrames]
-    // Sign convention: newTime = origTime * scale + k * 100ms
-    // Therefore audio frame i aligns with subtitle index (maxShiftFrames + i - k)
-    for (let k = -maxShiftFrames; k <= maxShiftFrames; k++) {
+    const evalShift = (k) => {
       let weightedSum = 0;
       let totalWeight = 0;
       let validWindows = 0;
@@ -182,12 +232,44 @@ export function matchSubtitleToVad(
         }
       }
 
-      const avgScore = totalWeight > 0 ? weightedSum / totalWeight : 0;
+      return {
+        avgScore: totalWeight > 0 ? weightedSum / totalWeight : 0,
+        validWindows,
+      };
+    };
 
-      if (scaleSpec.scale === 1.0 && k === 0) {
-        rawScore = avgScore;
+    // Always evaluate exact k = 0 for native scale
+    if (scaleSpec.scale === 1.0) {
+      const zeroRes = evalShift(0);
+      rawScore = zeroRes.avgScore;
+    }
+
+    // Stage 1: Coarse sweep every 5 frames (0.5s)
+    const coarseStep = maxShiftFrames > 100 ? 5 : 1;
+    const coarsePeaks = [];
+
+    for (let k = -maxShiftFrames; k <= maxShiftFrames; k += coarseStep) {
+      const { avgScore, validWindows } = evalShift(k);
+      coarsePeaks.push({ k, avgScore, validWindows });
+    }
+
+    // Sort coarse results and refine around the top 4 peaks (plus k = 0)
+    coarsePeaks.sort((a, b) => b.avgScore - a.avgScore);
+    const candidatesToRefine = new Set([0]);
+    for (let p = 0; p < Math.min(4, coarsePeaks.length); p++) {
+      const center = coarsePeaks[p].k;
+      const radius = coarseStep > 1 ? coarseStep + 3 : 0;
+      for (let d = -radius; d <= radius; d++) {
+        const k = center + d;
+        if (k >= -maxShiftFrames && k <= maxShiftFrames) {
+          candidatesToRefine.add(k);
+        }
       }
+    }
 
+    // Stage 2: Fine evaluation at 100ms precision
+    for (const k of candidatesToRefine) {
+      const { avgScore, validWindows } = evalShift(k);
       // Require non-1.0 FPS scales to beat native 1.0x by at least +0.055 to prevent overfitting
       const effectiveScore = scaleSpec.scale === 1.0 ? avgScore : avgScore - 0.055;
       const currentEffective =
@@ -217,7 +299,7 @@ export function matchSubtitleToVad(
 
 /**
  * Extract release metadata tokens from a filename (source type, resolution,
- * codec, proper/repack, release group) to help tie-break or score in fallback mode.
+ * codec, proper/repack, release group).
  */
 export function parseReleaseTokens(filename) {
   if (!filename || typeof filename !== 'string') {
@@ -267,7 +349,6 @@ export function scoreFilenameMatch(videoFilename, subHint) {
   if (v.resolution && s.resolution && v.resolution === s.resolution) score += 0.10;
   if (v.proper && s.proper) score += 0.05;
 
-  // Jaccard token overlap for remaining release identifiers (e.g. AMZN, NF, DSNP, HULU)
   if (v.tokens.size > 0 && s.tokens.size > 0) {
     let common = 0;
     for (const t of v.tokens) {
@@ -281,18 +362,12 @@ export function scoreFilenameMatch(videoFilename, subHint) {
 }
 
 /**
- * Compute Inter-Subtitle Consensus score (0..1) for each candidate subtitle by
- * comparing speech timelines against all peer candidates across sampled slices.
- *
- * When multiple people upload subtitles for the same movie/episode, well-timed
- * releases cluster tightly together in speech timing, while wrong-episode,
- * out-of-sync, or machine-broken files stand out as outliers.
+ * Compute Inter-Subtitle Consensus score (0..1) for each candidate subtitle.
  */
 export function computeConsensusScores(candidates) {
   const n = candidates.length;
   if (n <= 1) return candidates.map(() => 0.5);
 
-  // Determine median subtitle span to choose 3 representative probe slices
   const spans = candidates
     .map((c) => (c.cues.length > 0 ? c.cues[c.cues.length - 1].endMs / 1000 : 0))
     .filter((s) => s > 60)
@@ -305,7 +380,6 @@ export function computeConsensusScores(candidates) {
     { startSec: Math.round(medianSpan * 0.75), durationSec: 90 },
   ];
 
-  // Build soft timelines for each candidate
   const timelines = candidates.map((c) =>
     slices.map((sl) =>
       buildSoftTimeline(
@@ -335,7 +409,6 @@ export function computeConsensusScores(candidates) {
       }
       peerScores.push(count > 0 ? sum / count : 0);
     }
-    // Average similarity to the top 50% closest peers (cluster coherence)
     peerScores.sort((a, b) => b - a);
     const topK = Math.max(1, Math.ceil(peerScores.length * 0.5));
     let clusterAvg = 0;
@@ -347,55 +420,57 @@ export function computeConsensusScores(candidates) {
 }
 
 /**
- * Rank a list of parsed subtitle candidates using Audio VAD (if available),
- * Release Metadata matching, and Inter-Subtitle Consensus.
- *
- * Each candidate: { id, url, lang, cues, hint?, sourceAddon? }
+ * Rank candidate subtitles using:
+ *   - Tier 1: Live Audio VAD windows (`referenceMode = 'vad'`)
+ *   - Tier 2: Reference-Subtitle timing windows (`referenceMode = 'ref-sub'`)
+ *   - Tier 3: Inter-Subtitle Consensus + Release Metadata (`consensus`)
  */
 export function rankSubtitleCandidates(
   candidates,
-  { vadWindows = [], videoFilename = '', maxShiftSec = 20, detectFpsDrift = true } = {}
+  {
+    vadWindows = [],
+    referenceMode = 'vad',
+    videoFilename = '',
+    maxShiftSec = 45,
+    detectFpsDrift = true,
+  } = {}
 ) {
   const validCandidates = candidates.filter((c) => c.cues && c.cues.length >= 5);
   if (validCandidates.length === 0) return [];
 
-  const hasVad = Array.isArray(vadWindows) && vadWindows.length > 0;
+  const hasRefTimeline = Array.isArray(vadWindows) && vadWindows.length > 0;
   const consensusScores = computeConsensusScores(validCandidates);
 
   const scored = validCandidates.map((cand, idx) => {
     const filenameScore = scoreFilenameMatch(videoFilename, cand.hint || cand.id || cand.url);
     const consensusScore = consensusScores[idx];
 
-    if (hasVad) {
-      const vad = matchSubtitleToVad(cand.cues, vadWindows, {
+    if (hasRefTimeline) {
+      const match = matchSubtitleToVad(cand.cues, vadWindows, {
         maxShiftSec,
         detectFpsDrift,
       });
 
-      // Ranking priority for raw (unmodified) tracks:
-      // heavily weight zero-offset speech match (so already-synced tracks beat shifted ones),
-      // plus best achievable match and small tiebreakers for filename & consensus.
       const finalScore = round4(
-        0.65 * vad.rawScore +
-          0.20 * vad.bestScore +
+        0.65 * match.rawScore +
+          0.20 * match.bestScore +
           0.08 * filenameScore +
           0.07 * consensusScore
       );
 
-      // Sync potential score (used to pick which track to Auto-Sync at #1)
       const syncPotentialScore = round4(
-        0.82 * vad.bestScore + 0.10 * consensusScore + 0.08 * filenameScore
+        0.82 * match.bestScore + 0.10 * consensusScore + 0.08 * filenameScore
       );
 
       return {
         ...cand,
-        mode: 'vad',
-        rawScore: vad.rawScore,
-        bestScore: vad.bestScore,
-        bestOffsetMs: vad.bestOffsetMs,
-        bestScale: vad.bestScale,
-        scaleLabel: vad.scaleLabel,
-        vadWindowCount: vad.windowCount,
+        mode: referenceMode,
+        rawScore: match.rawScore,
+        bestScore: match.bestScore,
+        bestOffsetMs: match.bestOffsetMs,
+        bestScale: match.bestScale,
+        scaleLabel: match.scaleLabel,
+        vadWindowCount: match.windowCount,
         filenameScore,
         consensusScore,
         finalScore,
@@ -403,7 +478,6 @@ export function rankSubtitleCandidates(
       };
     }
 
-    // Fallback mode (no audio VAD windows available): Consensus + Release Metadata
     const finalScore = round4(0.65 * consensusScore + 0.35 * filenameScore);
     return {
       ...cand,

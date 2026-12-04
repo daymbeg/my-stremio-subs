@@ -120,11 +120,12 @@ export const DEFAULT_CONFIG = {
   streamAddons: [],
   subtitleAddons: [...DEFAULT_SUBTITLE_ADDONS],
   languages: ['eng'],
+  referenceLang: 'eng',
   autoSyncTop: true,
   showTvBanner: true,
   maxCandidates: 12,
-  probeWaitMs: 6500,
-  maxShiftSec: 20,
+  probeWaitMs: 9500,
+  maxShiftSec: 45,
   detectFpsDrift: true,
 };
 
@@ -168,6 +169,7 @@ export function normalizeConfig(raw = {}) {
     subtitleAddons:
       subtitleAddons.length > 0 ? subtitleAddons : [...DEFAULT_SUBTITLE_ADDONS],
     languages: languages.length > 0 ? languages : [...DEFAULT_CONFIG.languages],
+    referenceLang: normalizeLang(raw.referenceLang) || DEFAULT_CONFIG.referenceLang,
     autoSyncTop:
       typeof raw.autoSyncTop === 'boolean'
         ? raw.autoSyncTop
@@ -177,8 +179,8 @@ export function normalizeConfig(raw = {}) {
         ? raw.showTvBanner
         : DEFAULT_CONFIG.showTvBanner,
     maxCandidates: clampInt(raw.maxCandidates, 3, 25, DEFAULT_CONFIG.maxCandidates),
-    probeWaitMs: clampInt(raw.probeWaitMs, 1000, 15000, DEFAULT_CONFIG.probeWaitMs),
-    maxShiftSec: clampInt(raw.maxShiftSec, 5, 60, DEFAULT_CONFIG.maxShiftSec),
+    probeWaitMs: clampInt(raw.probeWaitMs, 1000, 20000, DEFAULT_CONFIG.probeWaitMs),
+    maxShiftSec: clampInt(raw.maxShiftSec, 5, 90, DEFAULT_CONFIG.maxShiftSec),
     detectFpsDrift:
       typeof raw.detectFpsDrift === 'boolean'
         ? raw.detectFpsDrift

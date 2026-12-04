@@ -1,0 +1,25 @@
+{
+  "name": "stremio-submatch-vad",
+  "version": "1.0.0",
+  "description": "Stremio addon for Google TV & all Stremio clients that scans available subtitles and matches/auto-syncs them to spoken dialogue using lightweight Voice Activity Detection (VAD).",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "stremio",
+    "stremio-addon",
+    "subtitles",
+    "vad",
+    "voice-activity-detection",
+    "subtitle-sync",
+    "google-tv"
+  ],
+  "license": "MIT"
+}

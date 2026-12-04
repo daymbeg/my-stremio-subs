@@ -1,0 +1,536 @@
+/**
+ * SubMatch VAD — Stremio Addon HTTP Server.
+ *
+ * Zero external npm dependencies (uses Node.js built-in http, crypto, os, url).
+ * Compatible with Google TV (Android TV), Stremio Desktop, Mobile, and Stremio Web.
+ */
+
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+import {
+  buildManifest,
+  decodeConfig,
+  normalizeConfig,
+  normalizeLang,
+} from './config.js';
+import { formatRetimedSrt, parseSubtitle } from './srt.js';
+import { isFfmpegAvailable, SessionProbeManager } from './audioProbe.js';
+import { rankSubtitleCandidates } from './matcher.js';
+import {
+  downloadCandidateSubtitles,
+  fetchUpstreamStreams,
+  fetchUpstreamSubtitles,
+  parseExtraArgs,
+} from './upstream.js';
+import { renderConfigurePage } from './ui.js';
+
+const DEFAULT_PORT = Number(process.env.PORT || 7000);
+const MAX_CACHED_SUBS = 200;
+const SUB_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Find local LAN IPv4 addresses so users running on their PC can easily see
+ * which address their Google TV on the same Wi-Fi can reach.
+ */
+export function getLocalLanUrls(port) {
+  const urls = [];
+  const ifaces = os.networkInterfaces();
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family === 'IPv4' && !info.internal) {
+        urls.push(`http://${info.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
+
+function getPublicOrigin(req) {
+  if (process.env.PUBLIC_URL) {
+    return process.env.PUBLIC_URL.replace(/\/+$/, '');
+  }
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto = protoHeader
+    ? String(protoHeader).split(',')[0].trim()
+    : 'http';
+  const hostHeader = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${DEFAULT_PORT}`;
+  const host = String(hostHeader).split(',')[0].trim();
+  return `${proto}://${host}`;
+}
+
+function setCorsHeaders(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+}
+
+function sendJson(res, statusCode, payload, cacheControl = 'no-cache') {
+  setCorsHeaders(res);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': cacheControl,
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function sendHtml(res, statusCode, html) {
+  setCorsHeaders(res);
+  res.writeHead(statusCode, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-cache',
+  });
+  res.end(html);
+}
+
+function sendText(res, statusCode, text, contentType = 'text/plain; charset=utf-8') {
+  setCorsHeaders(res);
+  res.writeHead(statusCode, {
+    'Content-Type': contentType,
+    'Cache-Control': 'public, max-age=3600',
+  });
+  res.end(text);
+}
+
+function readBodyJson(req, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function formatOffsetLabel(offsetMs) {
+  if (Math.abs(offsetMs) < 250) return 'native sync';
+  const sign = offsetMs > 0 ? '+' : '';
+  return `synced ${sign}${(offsetMs / 1000).toFixed(1)}s`;
+}
+
+/**
+ * Create a SubMatch VAD HTTP Server instance.
+ * Accepts optional dependency overrides (useful for unit/integration testing).
+ */
+export function createAppServer(options = {}) {
+  const sessionManager = options.sessionManager || new SessionProbeManager();
+  const portForDisplay = options.port || DEFAULT_PORT;
+  const enableBackgroundProbe = options.enableBackgroundProbe !== false;
+
+  // Cache for dynamically auto-synced SRT files served at /sub/:key.srt
+  const syncedSubCache = new Map(); // key -> { srt, createdAt }
+
+  function storeSyncedSub(srtContent) {
+    const now = Date.now();
+    for (const [k, v] of syncedSubCache) {
+      if (now - v.createdAt > SUB_CACHE_TTL_MS) syncedSubCache.delete(k);
+    }
+    if (syncedSubCache.size >= MAX_CACHED_SUBS) {
+      const oldestKey = syncedSubCache.keys().next().value;
+      if (oldestKey) syncedSubCache.delete(oldestKey);
+    }
+    const key = crypto.randomBytes(10).toString('base64url');
+    syncedSubCache.set(key, { srt: srtContent, createdAt: now });
+    return key;
+  }
+
+  /**
+   * Handle Stremio /stream/:type/:id.json
+   * Wraps direct HTTP/HTTPS streams with a zero-overhead 302 redirect (/play/:token)
+   * so we know the exact playing stream URL and can start background Audio VAD probing.
+   */
+  async function handleStreamRequest(req, res, config, type, rawId) {
+    const id = decodeURIComponent(rawId.replace(/\.json$/i, ''));
+    if (!config.streamAddons || config.streamAddons.length === 0) {
+      return sendJson(res, 200, { streams: [] });
+    }
+
+    const origin = getPublicOrigin(req);
+    const upstreamStreams = await fetchUpstreamStreams(config.streamAddons, type, id);
+
+    const wrapped = upstreamStreams.map((stream) => {
+      const { _sourceAddon, ...cleanStream } = stream;
+
+      // Only wrap direct HTTP/HTTPS URL streams (Debrid, HTTP, WebDAV, direct media)
+      if (typeof cleanStream.url === 'string' && /^https?:\/\//i.test(cleanStream.url)) {
+        const hints = cleanStream.behaviorHints || {};
+        const headers = hints.proxyHeaders?.request || {};
+        const token = sessionManager.registerStreamToken({
+          type,
+          id,
+          streamUrl: cleanStream.url,
+          filename: hints.filename || '',
+          videoSize: Number(hints.videoSize) || 0,
+          headers,
+        });
+
+        const baseName = cleanStream.name || 'Stream';
+        return {
+          ...cleanStream,
+          name: baseName.includes('[VAD]') ? baseName : `${baseName} [VAD]`,
+          url: `${origin}/play/${token}`,
+        };
+      }
+
+      // Pass through P2P infoHash / externalUrl streams untouched
+      return cleanStream;
+    });
+
+    return sendJson(res, 200, { streams: wrapped }, 'no-store');
+  }
+
+  /**
+   * Handle /play/:token — immediately 302 redirects Google TV to the original video stream
+   * while kicking off lightweight multi-window Audio VAD probing in the background.
+   */
+  function handlePlayRedirect(req, res, token) {
+    const entry = sessionManager.getStreamToken(token);
+    if (!entry) {
+      return sendJson(res, 404, { error: 'Stream session expired. Please re-select the stream.' });
+    }
+
+    // Start background VAD probing (no-op if already probing/ready for this URL)
+    if (enableBackgroundProbe && isFfmpegAvailable()) {
+      sessionManager.startPlaybackProbe(entry);
+    }
+
+    setCorsHeaders(res);
+    res.writeHead(302, {
+      Location: entry.streamUrl,
+      'Cache-Control': 'no-store',
+    });
+    res.end();
+  }
+
+  /**
+   * Handle Stremio /subtitles/:type/:id(/:extra).json
+   * Scans candidate subtitles from upstream addons, correlates against active Audio VAD
+   * (or Consensus + Release Metadata fallback), ranks them, and serves an Auto-Synced #1 track.
+   */
+  async function handleSubtitlesRequest(req, res, config, type, rawId, rawExtra = '') {
+    const id = decodeURIComponent(rawId.replace(/\.json$/i, ''));
+    const extra = parseExtraArgs(rawExtra);
+    const origin = getPublicOrigin(req);
+
+    // Fetch candidate subtitle descriptors & locate active audio VAD probe in parallel
+    const [rawCandidates, probeRecord] = await Promise.all([
+      fetchUpstreamSubtitles(config.subtitleAddons, type, id, extra, {
+        languages: config.languages,
+      }),
+      sessionManager.findProbeForSubtitles({
+        id,
+        filename: extra.filename || '',
+        videoSize: Number(extra.videoSize) || 0,
+        waitMs: config.probeWaitMs,
+      }),
+    ]);
+
+    if (rawCandidates.length === 0) {
+      return sendJson(res, 200, { subtitles: [] });
+    }
+
+    const vadWindows = probeRecord?.windows || [];
+
+    // Group raw candidates by language so every configured language gets ranked cleanly
+    const byLang = new Map();
+    for (const c of rawCandidates) {
+      const lang = normalizeLang(c.lang) || 'eng';
+      if (!byLang.has(lang)) byLang.set(lang, []);
+      byLang.get(lang).push(c);
+    }
+
+    const perLangLimit = Math.max(
+      4,
+      Math.ceil(config.maxCandidates / Math.max(1, byLang.size))
+    );
+
+    const finalSubtitles = [];
+
+    for (const [lang, langCandidates] of byLang.entries()) {
+      const parsed = await downloadCandidateSubtitles(langCandidates, {
+        limit: perLangLimit,
+      });
+
+      if (parsed.length === 0) {
+        // Fallback: return raw upstream descriptors if downloads failed
+        for (const raw of langCandidates.slice(0, 5)) {
+          finalSubtitles.push({
+            id: `submatch-raw-${raw.id || Math.random().toString(36).slice(2, 8)}`,
+            url: raw.url,
+            lang,
+          });
+        }
+        continue;
+      }
+
+      const ranked = rankSubtitleCandidates(parsed, {
+        vadWindows,
+        videoFilename: extra.filename || '',
+        maxShiftSec: config.maxShiftSec,
+        detectFpsDrift: config.detectFpsDrift,
+      });
+
+      if (ranked.length === 0) continue;
+
+      // Pick the best track for #1 auto-synced version
+      const bestForSync = [...ranked].sort(
+        (a, b) => b.syncPotentialScore - a.syncPotentialScore
+      )[0];
+
+      const needsRetime =
+        bestForSync.mode === 'vad' &&
+        (Math.abs(bestForSync.bestOffsetMs) >= 300 ||
+          Math.abs(bestForSync.bestScale - 1.0) > 0.0005);
+
+      const topPct = Math.round(
+        (bestForSync.mode === 'vad' ? bestForSync.bestScore : bestForSync.finalScore) * 100
+      );
+
+      // Serve an auto-synced (and/or TV-banner-annotated) #1 subtitle when enabled
+      if (config.autoSyncTop && (needsRetime || config.showTvBanner)) {
+        const modeTag = bestForSync.mode === 'vad' ? 'SubMatch VAD' : 'SubMatch';
+        const syncDesc =
+          bestForSync.mode === 'vad'
+            ? formatOffsetLabel(bestForSync.bestOffsetMs) +
+              (Math.abs(bestForSync.bestScale - 1.0) > 0.0005
+                ? ` • ${bestForSync.scaleLabel}`
+                : '')
+            : 'best consensus match';
+
+        const bannerText = config.showTvBanner
+          ? `[${modeTag} • ${topPct}% match • ${syncDesc}]`
+          : '';
+
+        const retimedSrt = formatRetimedSrt(bestForSync.cues, {
+          shiftMs: bestForSync.mode === 'vad' ? bestForSync.bestOffsetMs : 0,
+          scale: bestForSync.mode === 'vad' ? bestForSync.bestScale : 1.0,
+          bannerText,
+        });
+
+        const subKey = storeSyncedSub(retimedSrt);
+        finalSubtitles.push({
+          id: `submatch-${bestForSync.mode}-top-${topPct}pct-${lang}`,
+          url: `${origin}/sub/${subKey}.srt`,
+          lang,
+        });
+      }
+
+      // Append ranked original tracks so users can still fall back to #2, #3, etc.
+      for (let i = 0; i < ranked.length; i++) {
+        const item = ranked[i];
+        const pct = Math.round(item.rawScore * 100);
+        finalSubtitles.push({
+          id: `submatch-rank${i + 1}-${pct}pct-${lang}-${i}`,
+          url: item.url,
+          lang,
+        });
+      }
+
+      sessionManager.logActivity({
+        mediaId: id,
+        lang,
+        mode: bestForSync.mode,
+        scannedCount: parsed.length,
+        vadWindows: vadWindows.length,
+        topScore: bestForSync.mode === 'vad' ? bestForSync.bestScore : bestForSync.finalScore,
+        topOffsetMs: bestForSync.bestOffsetMs,
+        scaleLabel: bestForSync.scaleLabel,
+      });
+    }
+
+    return sendJson(res, 200, { subtitles: finalSubtitles }, 'no-store');
+  }
+
+  /**
+   * Main HTTP request router.
+   */
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (req.method === 'OPTIONS') {
+        setCorsHeaders(res);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const pathname = urlObj.pathname;
+
+      // 1. Root redirect -> /configure
+      if (pathname === '/' || pathname === '') {
+        res.writeHead(302, { Location: '/configure' });
+        res.end();
+        return;
+      }
+
+      // 2. Status & diagnostics API
+      if (pathname === '/api/status' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          ffmpegAvailable: isFfmpegAvailable(),
+          lanUrls: getLocalLanUrls(portForDisplay),
+          recentActivity: sessionManager.getRecentActivity(),
+        });
+      }
+
+      // 3. Test-match endpoint (allows testing SRT ranking against synthetic/provided VAD windows)
+      if (pathname === '/api/test-match' && req.method === 'POST') {
+        const body = await readBodyJson(req);
+        const candidates = (body.subtitles || []).map((s, idx) => ({
+          id: s.id || `sub-${idx + 1}`,
+          url: s.url || `memory://sub-${idx + 1}`,
+          lang: s.lang || 'eng',
+          hint: s.hint || '',
+          cues: parseSubtitle(s.content || ''),
+        }));
+        const vadWindows = (body.vadWindows || []).map((w) => ({
+          startSec: Number(w.startSec) || 0,
+          frames: Uint8Array.from(w.frames || []),
+        }));
+        const ranked = rankSubtitleCandidates(candidates, {
+          vadWindows,
+          videoFilename: body.videoFilename || '',
+          maxShiftSec: Number(body.maxShiftSec) || 20,
+          detectFpsDrift: body.detectFpsDrift !== false,
+        });
+        return sendJson(res, 200, {
+          results: ranked.map(({ cues, ...summary }) => ({
+            ...summary,
+            cueCount: cues.length,
+          })),
+        });
+      }
+
+      // 4. Play redirect endpoint: /play/:token
+      const playMatch = pathname.match(/^\/play\/([A-Za-z0-9_-]+)$/);
+      if (playMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+        return handlePlayRedirect(req, res, playMatch[1]);
+      }
+
+      // 5. Auto-synced subtitle endpoint: /sub/:key.srt
+      const subMatch = pathname.match(/^\/sub\/([A-Za-z0-9_-]+)\.srt$/);
+      if (subMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+        const entry = syncedSubCache.get(subMatch[1]);
+        if (!entry) {
+          return sendText(res, 404, 'Subtitle expired. Please re-open subtitles in Stremio.');
+        }
+        return sendText(res, 200, entry.srt, 'text/plain; charset=utf-8');
+      }
+
+      // 6. Configuration web UI: /configure or /:config/configure
+      if (pathname === '/configure' || /^\/[^/]+\/configure$/.test(pathname)) {
+        const segs = pathname.split('/').filter(Boolean);
+        const config = segs.length === 2 ? decodeConfig(segs[0]) : normalizeConfig({});
+        const html = renderConfigurePage({
+          config,
+          publicOrigin: getPublicOrigin(req),
+          lanUrls: getLocalLanUrls(portForDisplay),
+          ffmpegAvailable: isFfmpegAvailable(),
+        });
+        return sendHtml(res, 200, html);
+      }
+
+      // 7. Manifest: /manifest.json or /:config/manifest.json
+      if (pathname === '/manifest.json') {
+        return sendJson(res, 200, buildManifest(normalizeConfig({})), 'public, max-age=300');
+      }
+      const configManifestMatch = pathname.match(/^\/([^/]+)\/manifest\.json$/);
+      if (configManifestMatch) {
+        const config = decodeConfig(configManifestMatch[1]);
+        return sendJson(res, 200, buildManifest(config), 'public, max-age=300');
+      }
+
+      // 8. Stream endpoint: (/:config)/stream/:type/:id.json
+      const streamMatch = pathname.match(
+        /^(?:\/([^/]+))?\/stream\/([^/]+)\/([^/]+)\.json$/
+      );
+      if (streamMatch) {
+        const config = streamMatch[1] ? decodeConfig(streamMatch[1]) : normalizeConfig({});
+        return await handleStreamRequest(req, res, config, streamMatch[2], streamMatch[3]);
+      }
+
+      // 9. Subtitles endpoint: (/:config)/subtitles/:type/:id.json OR /:id/:extra.json
+      const subWithExtraMatch = pathname.match(
+        /^(?:\/([^/]+))?\/subtitles\/([^/]+)\/([^/]+)\/(.+)\.json$/
+      );
+      if (subWithExtraMatch) {
+        const config = subWithExtraMatch[1]
+          ? decodeConfig(subWithExtraMatch[1])
+          : normalizeConfig({});
+        return await handleSubtitlesRequest(
+          req,
+          res,
+          config,
+          subWithExtraMatch[2],
+          subWithExtraMatch[3],
+          subWithExtraMatch[4]
+        );
+      }
+
+      const subSimpleMatch = pathname.match(
+        /^(?:\/([^/]+))?\/subtitles\/([^/]+)\/([^/]+)\.json$/
+      );
+      if (subSimpleMatch) {
+        const config = subSimpleMatch[1]
+          ? decodeConfig(subSimpleMatch[1])
+          : normalizeConfig({});
+        return await handleSubtitlesRequest(
+          req,
+          res,
+          config,
+          subSimpleMatch[2],
+          subSimpleMatch[3],
+          ''
+        );
+      }
+
+      return sendJson(res, 404, { error: 'Not Found' });
+    } catch (err) {
+      return sendJson(res, 500, { error: err?.message || 'Internal Server Error' });
+    }
+  });
+
+  return { server, sessionManager };
+}
+
+// Start standalone server only when executed directly (`node src/server.js`)
+const isMain =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]).toLowerCase() ===
+    path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
+
+if (isMain) {
+  const { server } = createAppServer({ port: DEFAULT_PORT });
+  server.listen(DEFAULT_PORT, '0.0.0.0', () => {
+    const ffmpegOk = isFfmpegAvailable();
+    const lanUrls = getLocalLanUrls(DEFAULT_PORT);
+    console.log(`\n================================================`);
+    console.log(`  SubMatch VAD — Stremio Addon Server`);
+    console.log(`================================================`);
+    console.log(`  Configure UI : http://localhost:${DEFAULT_PORT}/configure`);
+    for (const u of lanUrls) {
+      console.log(`  LAN Network  : ${u}/configure`);
+    }
+    console.log(`  Audio VAD    : ${ffmpegOk ? 'ENABLED (ffmpeg detected)' : 'FALLBACK MODE (ffmpeg not found)'}`);
+    console.log(`================================================\n`);
+  });
+}
